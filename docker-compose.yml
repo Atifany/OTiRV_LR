@@ -1,0 +1,187 @@
+# Кластер Kafka: 3 combined-узла в режиме KRaft (broker + controller в одном процессе).
+# Официальный образ apache/kafka:4.4.0 читает настройки из переменных KAFKA_*.
+#
+# Листенеры на узел:
+#   INTERNAL   :9092 — связь между брокерами (внутри docker-сети)
+#   CONTROLLER :9093 — метаданные KRaft (только для голосований контроллеров)
+#   EXTERNAL   :9094 — для клиентов с хоста (localhost:29092/93/94)
+#
+# Порты на хосте: kafka1=29092, kafka2=29093, kafka3=29094.
+
+x-kafka-common: &kafka-common
+  image: ${KAFKA_IMAGE}
+  restart: unless-stopped
+  environment: &kafka-env
+    CLUSTER_ID: ${CLUSTER_ID}
+    # combined-узел: один процесс и broker, и controller
+    KAFKA_PROCESS_ROLES: broker,controller
+    # Кворум контроллеров: все 3 узла голосуют по CONTROLLER-листенеру (:9093)
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+    KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+    # Системные топики тоже с RF=3 — иначе переживут падение одного брокера
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    # Auto-create выключаем: иначе топик создастся с RF=1 без репликации
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    KAFKA_LOG_DIRS: /var/lib/kafka/data
+    # JVM-лимит, чтобы 3 брокера + мониторинг влезли в Docker Desktop
+    KAFKA_HEAP_OPTS: -Xms512M -Xmx512M
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 10s
+    timeout: 10s
+    retries: 12
+    start_period: 30s
+
+# Общий образ и окружение для Python-клиентов (продюсер/консьюмер).
+x-client: &client
+  image: otirv-lr-clients:latest
+  build: .
+  profiles: ["clients"]
+  restart: unless-stopped
+  # Даём время на flush() буфера при остановке.
+  stop_grace_period: 20s
+  environment: &client-env
+    KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-kafka1:9092,kafka2:9092,kafka3:9092}"
+    KAFKA_TOPIC: "${KAFKA_TOPIC:-sensor-readings}"
+  depends_on:
+    kafka1:
+      condition: service_healthy
+    kafka2:
+      condition: service_healthy
+    kafka3:
+      condition: service_healthy
+
+services:
+  kafka1:
+    <<: *kafka-common
+    hostname: kafka1
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:9092,EXTERNAL://localhost:29092
+    ports:
+      - "29092:9094"
+    volumes:
+      - kafka1-data:/var/lib/kafka/data
+
+  kafka2:
+    <<: *kafka-common
+    hostname: kafka2
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,EXTERNAL://localhost:29093
+    ports:
+      - "29093:9094"
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+
+  kafka3:
+    <<: *kafka-common
+    hostname: kafka3
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka3:9092,EXTERNAL://localhost:29094
+    ports:
+      - "29094:9094"
+    volumes:
+      - kafka3-data:/var/lib/kafka/data
+
+  producer:
+    <<: *client
+    environment:
+      <<: *client-env
+      # Значения по умолчанию; переопределяются переменными окружения при запуске.
+      SENSORS: "${SENSORS:-6}"
+      INTERVAL: "${INTERVAL:-0.5}"
+      CLIENT_ID: "${CLIENT_ID:-sensor-producer-1}"
+    command: ["python", "-u", "src/producer.py"]
+
+  # Масштабируемый консьюмер: docker compose --profile clients up -d --scale consumer=N.
+  # CLIENT_ID не фиксируем — consumer.py берёт hostname контейнера (уникален на реплику).
+  consumer:
+    <<: *client
+    environment:
+      <<: *client-env
+      # Значения по умолчанию; переопределяются переменными окружения при запуске.
+      GROUP_ID: "${GROUP_ID:-sensor-aggregator}"
+      BATCH_SIZE: "${BATCH_SIZE:-500}"
+      PRINT_EVERY: "${PRINT_EVERY:-5.0}"
+    command: ["python", "-u", "src/consumer.py"]
+
+  # --- Мониторинг ---
+
+  # Опрашивает брокеров и отдаёт метрики в формате Prometheus (/metrics).
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.9.0
+    restart: unless-stopped
+    command:
+      - --kafka.server=kafka1:9092
+      - --kafka.server=kafka2:9092
+      - --kafka.server=kafka3:9092
+    ports:
+      - "9308:9308"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+
+  # Собирает метрики с kafka-exporter, хранит временные ряды.
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - kafka-exporter
+
+  # Визуализация метрик из Prometheus (datasource и дашборд провижинятся).
+  grafana:
+    image: grafana/grafana:11.3.1
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+  # Веб-UI для осмотра топиков, сообщений, групп и лага.
+  kafbat-ui:
+    image: ghcr.io/kafbat/kafka-ui:v1.0.0
+    restart: unless-stopped
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:9092,kafka2:9092,kafka3:9092
+    ports:
+      - "8080:8080"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+
+volumes:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:
