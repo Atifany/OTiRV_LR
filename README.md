@@ -61,6 +61,9 @@ docker compose down -v          # то же + удалить volumes (чисты
 
 ## Сводка: главные демонстрационные команды
 
+настройки ролей controller-broker и RF и minISR в docker-compose.yml
+akcs=all захардкожен в продюсере
+
 Все ключевые сценарии в одном месте. Каждый пункт можно выполнить независимо.
 
 ### 1. Отказ брокера (симуляция по имени и роли)
@@ -127,6 +130,25 @@ docker compose exec -T kafka1 /opt/kafka/bin/kafka-topics.sh \
 ```
 Ожидаем: у каждой партиции `Leader` — один брокер, `Replicas` и `Isr` — по 3.
 Лидеры партиций распределены между разными брокерами.
+
+### 5b. Какой датчик в какой партиции (key → partition mapping)
+```bash
+docker compose exec -T kafka1 /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka1:9092 --topic sensor-readings \
+  --from-beginning --max-messages 12 --timeout-ms 5000 \
+  --formatter-property print.key=true --formatter-property print.partition=true
+```
+Вывод показывает `ключ: JSON` и номер партиции. Пример:
+```
+sensor-03: {"sensor_id":"sensor-03","timestamp":"...","value":45.123,"seq":1}	2
+sensor-03: {"sensor_id":"sensor-03","timestamp":"...","value":44.891,"seq":2}	2
+sensor-01: {"sensor_id":"sensor-01","timestamp":"...","value":67.234,"seq":1}	0
+sensor-05: {"sensor_id":"sensor-05","timestamp":"...","value":23.456,"seq":1}	4
+```
+Каждый датчик (ключ) **всегда** попадает в одну и ту же партицию — это гарантирует
+сохранение порядка событий внутри датчика. Консьюмер с `--from-beginning` читает
+с начала топика, `--max-messages 12` ограничивает вывод, `--timeout-ms 5000` —
+прекращает чтение через 5 секунд.
 
 ### 6. Поток сообщений прямо с брокера (console consumer)
 ```bash
