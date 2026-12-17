@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Локальные данные и артефакты экспериментов
+pgdata/
+app_logs/
+dbeaver_data/
+*.log

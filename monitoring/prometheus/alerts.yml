@@ -1,0 +1,73 @@
+# Правила алертов по consumer lag.
+#
+# Смысл lag: сколько сообщений уже лежит в конце журнала партиции, но ещё не
+# подтверждено (не закоммичено) consumer-группой. Lag = log_end_offset -
+# committed_offset. Это «долг» обработчика перед потоком данных.
+groups:
+  - name: kafka-consumer-lag
+    interval: 5s
+    rules:
+      # Суммарный lag по всем партициям топика events для группы processor.
+      # 500 сообщений при ~25 соб/с — это ~20 секунд отставания: уже заметно,
+      # но ещё не авария.
+      - alert: ConsumerLagHigh
+        expr: sum(kafka_consumergroup_lag{consumergroup="processor",topic="events"}) > 500
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer lag группы processor выше 500"
+          description: >-
+            Суммарный lag = {{ $value | printf "%.0f" }} сообщений. Обработчик не
+            успевает за потоком: проверьте логи processor и доступность sink.
+
+      # Lag не убывает — значит обработчик стоит, а не просто отстал.
+      # deriv() — скорость изменения lag за 1 минуту; отсутствие падения при
+      # ненулевом lag означает, что оффсеты не двигаются.
+      - alert: ConsumerLagStuck
+        expr: >-
+          sum(kafka_consumergroup_lag{consumergroup="processor",topic="events"}) > 0
+          and deriv(sum(kafka_consumergroup_lag{consumergroup="processor",topic="events"})[1m:15s]) >= 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Lag группы processor не уменьшается"
+          description: >-
+            Lag = {{ $value | printf "%.0f" }} и не падает уже минуту. Похоже,
+            процессор не обрабатывает сообщения (упал, ждёт sink или нет кворума).
+
+      # В группе не осталось живых участников: партиции никто не читает.
+      - alert: ProcessorGroupEmpty
+        expr: kafka_consumergroup_members{consumergroup="processor"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "В группе processor нет активных участников"
+          description: >-
+            Ни один консьюмер не держит партиции: события копятся в топике и
+            не обрабатываются.
+
+      # Есть партиции с недостаточным числом синхронных реплик: риск потери
+      # данных при отказе ещё одного брокера.
+      - alert: TopicUnderReplicated
+        expr: kafka_topic_partition_under_replicated_partition{topic="events"} > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "У топика events есть under-replicated партиции"
+          description: >-
+            Партиций с недостаточной репликацией: {{ $value }}. Проверьте
+            состояние брокеров и ISR.
+
+      # Сам экспортёр недоступен — метрики не собираются, слепая зона.
+      - alert: KafkaExporterDown
+        expr: up{job="kafka-exporter"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "kafka-exporter не отвечает"
+          description: "Prometheus не может собрать метрики Kafka: lag не наблюдается."

@@ -1,187 +1,266 @@
-# Кластер Kafka: 3 combined-узла в режиме KRaft (broker + controller в одном процессе).
-# Официальный образ apache/kafka:4.4.0 читает настройки из переменных KAFKA_*.
+# ЛР6 — пайплайн обработки событий с валидацией, DLQ и хаос-тестами.
 #
-# Листенеры на узел:
-#   INTERNAL   :9092 — связь между брокерами (внутри docker-сети)
-#   CONTROLLER :9093 — метаданные KRaft (только для голосований контроллеров)
-#   EXTERNAL   :9094 — для клиентов с хоста (localhost:29092/93/94)
+# Кластер Kafka в режиме KRaft: 3 combined-узла (broker + controller в одном процессе).
+# Параметры надёжности сохранены из скелета задания:
+#   RF=3, min.insync.replicas=2, transaction.state.log RF=3 / minISR=2, NUM_PARTITIONS=3.
 #
-# Порты на хосте: kafka1=29092, kafka2=29093, kafka3=29094.
+# Листенеры узла:
+#   PLAINTEXT  :9092 — клиенты и межброкерное общение
+#   CONTROLLER :9083 — голосования кворума KRaft
+#
+# Поток данных:
+#   generator --> events --> processor --> sink (PostgreSQL)
+#                              |
+#                              +--> events.dlq (невалидные события)
+#
+# Порт 9083 — из скелета задания, не менять: он прописан в CONTROLLER_QUORUM_VOTERS.
 
-x-kafka-common: &kafka-common
-  image: ${KAFKA_IMAGE}
-  restart: unless-stopped
-  environment: &kafka-env
-    CLUSTER_ID: ${CLUSTER_ID}
-    # combined-узел: один процесс и broker, и controller
-    KAFKA_PROCESS_ROLES: broker,controller
-    # Кворум контроллеров: все 3 узла голосуют по CONTROLLER-листенеру (:9093)
-    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
-    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
-    KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-    KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
-    # Системные топики тоже с RF=3 — иначе переживут падение одного брокера
-    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
-    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
-    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
-    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
-    KAFKA_MIN_INSYNC_REPLICAS: 2
-    # Auto-create выключаем: иначе топик создастся с RF=1 без репликации
-    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-    KAFKA_LOG_DIRS: /var/lib/kafka/data
-    # JVM-лимит, чтобы 3 брокера + мониторинг влезли в Docker Desktop
-    KAFKA_HEAP_OPTS: -Xms512M -Xmx512M
-  healthcheck:
-    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
-    interval: 10s
-    timeout: 10s
-    retries: 12
-    start_period: 30s
+# Общее окружение всех узлов кластера (отличаются только NODE_ID и ADVERTISED_LISTENERS).
+x-kafka-env: &kafka-env
+  KAFKA_NODE_ID: 1
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9083
+  KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9083,2@kafka-2:9083,3@kafka-3:9083
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+  # --- Параметры надёжности из скелета ---
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_NUM_PARTITIONS: 3
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  CLUSTER_ID: "${CLUSTER_ID}"
+  # --- Дополнительно к скелету ---
+  # Топики создаёт сервис kafka-init явно (см. ниже), чтобы у них были RF=3 и minISR=2.
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  # Не выбирать лидером несинхронизированную реплику: лучше пауза, чем потеря данных.
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  # JVM-лимит: 3 брокера + Postgres + мониторинг должны влезть в Docker Desktop.
+  KAFKA_HEAP_OPTS: -Xms512M -Xmx512M
 
-# Общий образ и окружение для Python-клиентов (продюсер/консьюмер).
-x-client: &client
-  image: otirv-lr-clients:latest
-  build: .
-  profiles: ["clients"]
-  restart: unless-stopped
-  # Даём время на flush() буфера при остановке.
-  stop_grace_period: 20s
-  environment: &client-env
-    KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP:-kafka1:9092,kafka2:9092,kafka3:9092}"
-    KAFKA_TOPIC: "${KAFKA_TOPIC:-sensor-readings}"
-  depends_on:
-    kafka1:
-      condition: service_healthy
-    kafka2:
-      condition: service_healthy
-    kafka3:
-      condition: service_healthy
+x-kafka-healthcheck: &kafka-healthcheck
+  test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+  interval: 10s
+  timeout: 10s
+  retries: 12
+  start_period: 30s
 
 services:
-  kafka1:
-    <<: *kafka-common
-    hostname: kafka1
+  kafka-1:
+    image: ${KAFKA_IMAGE}
+    container_name: kafka-1
+    restart: unless-stopped
     environment:
       <<: *kafka-env
       KAFKA_NODE_ID: 1
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:9092,EXTERNAL://localhost:29092
-    ports:
-      - "29092:9094"
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092
+    healthcheck: *kafka-healthcheck
     volumes:
-      - kafka1-data:/var/lib/kafka/data
+      - kafka-1-data:/var/lib/kafka/data
 
-  kafka2:
-    <<: *kafka-common
-    hostname: kafka2
+  kafka-2:
+    image: ${KAFKA_IMAGE}
+    container_name: kafka-2
+    restart: unless-stopped
     environment:
       <<: *kafka-env
       KAFKA_NODE_ID: 2
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,EXTERNAL://localhost:29093
-    ports:
-      - "29093:9094"
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9092
+    healthcheck: *kafka-healthcheck
     volumes:
-      - kafka2-data:/var/lib/kafka/data
+      - kafka-2-data:/var/lib/kafka/data
 
-  kafka3:
-    <<: *kafka-common
-    hostname: kafka3
+  kafka-3:
+    image: ${KAFKA_IMAGE}
+    container_name: kafka-3
+    restart: unless-stopped
     environment:
       <<: *kafka-env
       KAFKA_NODE_ID: 3
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka3:9092,EXTERNAL://localhost:29094
-    ports:
-      - "29094:9094"
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:9092
+    healthcheck: *kafka-healthcheck
     volumes:
-      - kafka3-data:/var/lib/kafka/data
+      - kafka-3-data:/var/lib/kafka/data
 
-  producer:
-    <<: *client
+  # Одноразовый сервис: создаёт топики events и events.dlq с RF=3 и minISR=2.
+  # Запускается после готовности всех брокеров; повторный запуск безопасен (--if-not-exists).
+  kafka-init:
+    image: ${KAFKA_IMAGE}
+    container_name: kafka-init
+    restart: "no"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        for topic in events events.dlq; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
+            --create --if-not-exists --topic "$$topic" \
+            --partitions 3 --replication-factor 3 \
+            --config min.insync.replicas=2
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
+          --describe --topic events
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
+          --describe --topic events.dlq
+
+  # Генератор потока: 5 датчиков температуры, событие каждые 0.2 с от каждого.
+  generator:
+    build: ./generator
+    container_name: generator
+    restart: unless-stopped
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
     environment:
-      <<: *client-env
-      # Значения по умолчанию; переопределяются переменными окружения при запуске.
-      SENSORS: "${SENSORS:-6}"
-      INTERVAL: "${INTERVAL:-0.5}"
-      CLIENT_ID: "${CLIENT_ID:-sensor-producer-1}"
-    command: ["python", "-u", "src/producer.py"]
+      BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      TOPIC: events
+      SENSORS: "5"
+      INTERVAL: "0.2"
+      CLIENT_ID: generator
+    stop_grace_period: 20s
 
-  # Масштабируемый консьюмер: docker compose --profile clients up -d --scale consumer=N.
-  # CLIENT_ID не фиксируем — consumer.py берёт hostname контейнера (уникален на реплику).
-  consumer:
-    <<: *client
+  # Инъектор «ядовитых» сообщений — запуск по требованию:
+  #   docker compose run --rm poison
+  poison:
+    build: ./generator
+    profiles: ["tools"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
     environment:
-      <<: *client-env
-      # Значения по умолчанию; переопределяются переменными окружения при запуске.
-      GROUP_ID: "${GROUP_ID:-sensor-aggregator}"
-      BATCH_SIZE: "${BATCH_SIZE:-500}"
-      PRINT_EVERY: "${PRINT_EVERY:-5.0}"
-    command: ["python", "-u", "src/consumer.py"]
+      BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      TOPIC: events
+      CLIENT_ID: poison
+    command: ["python", "-u", "poison.py"]
 
-  # --- Мониторинг ---
+  # Приёмник: PostgreSQL. Таблицы создаются из sink/init.sql при первом старте.
+  sink:
+    image: postgres:16-alpine
+    container_name: sink
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pipeline}
+      POSTGRES_USER: ${POSTGRES_USER:-pipeline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pipeline}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pipeline} -d ${POSTGRES_DB:-pipeline}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - sink-data:/var/lib/postgresql/data
+      - ./sink/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
 
-  # Опрашивает брокеров и отдаёт метрики в формате Prometheus (/metrics).
+  # Обработчик: читает events, валидирует, дедуплицирует, пишет в sink,
+  # невалидное отправляет в events.dlq. Группа processor.
+  # Масштабируется через docker compose up --scale processor=N — каждая реплика
+  # вступает в одну consumer-группу "processor", Kafka распределяет партиции
+  # между репликами автоматически (cooperative-sticky).
+  processor:
+    build: ./processor
+    restart: unless-stopped
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      sink:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      TOPIC: events
+      DLQ_TOPIC: events.dlq
+      GROUP_ID: processor
+      # CLIENT_ID не задаём: ${HOSTNAME} подставляется compose из окружения ХОСТА
+      # один раз и одинаково для всех реплик. Процессор сам возьмёт
+      # processor-<hostname контейнера>, а он уникален у каждой реплики.
+      WINDOW_SECONDS: "30"
+      BUCKET_SECONDS: "5"
+      FLUSH_EVERY: "5.0"
+      STATS_EVERY: "5.0"
+      POSTGRES_DB: ${POSTGRES_DB:-pipeline}
+      POSTGRES_USER: ${POSTGRES_USER:-pipeline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pipeline}
+      PGHOST: sink
+      PGPORT: "5432"
+    # Даём время закоммитить оффсет и закрыть соединения при остановке.
+    stop_grace_period: 20s
+    deploy:
+      replicas: 1
+
+  # --- Наблюдаемость -------------------------------------------------------
+  # kafka-exporter читает метаданные кластера и оффсеты consumer-групп через
+  # обычный Kafka-протокол. Именно он отдаёт consumer lag:
+  #   kafka_consumergroup_lag = log_end_offset - committed_offset.
   kafka-exporter:
-    image: danielqsj/kafka-exporter:v1.9.0
+    image: danielqsj/kafka-exporter:v1.12.0
+    container_name: kafka-exporter
     restart: unless-stopped
     command:
-      - --kafka.server=kafka1:9092
-      - --kafka.server=kafka2:9092
-      - --kafka.server=kafka3:9092
+      - --kafka.server=kafka-1:9092
+      - --kafka.server=kafka-2:9092
+      - --kafka.server=kafka-3:9092
+      # Интересует только наша группа: служебные группы шумят в метриках.
+      - --group.filter=processor
+      - --web.listen-address=:9308
+      - --verbosity=0
     ports:
       - "9308:9308"
     depends_on:
-      kafka1:
-        condition: service_healthy
-      kafka2:
-        condition: service_healthy
-      kafka3:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
 
-  # Собирает метрики с kafka-exporter, хранит временные ряды.
   prometheus:
     image: prom/prometheus:v2.55.1
+    container_name: prometheus
     restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
     ports:
       - "9090:9090"
     depends_on:
       - kafka-exporter
 
-  # Визуализация метрик из Prometheus (datasource и дашборд провижинятся).
   grafana:
     image: grafana/grafana:11.3.1
+    container_name: grafana
     restart: unless-stopped
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
-      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Демо-стенд: не требуем смены пароля и не шлём телеметрию.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_USERS_DEFAULT_THEME: light
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
     ports:
       - "3000:3000"
     depends_on:
       - prometheus
 
-  # Веб-UI для осмотра топиков, сообщений, групп и лага.
-  kafbat-ui:
-    image: ghcr.io/kafbat/kafka-ui:v1.0.0
-    restart: unless-stopped
-    environment:
-      KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:9092,kafka2:9092,kafka3:9092
-    ports:
-      - "8080:8080"
-    depends_on:
-      kafka1:
-        condition: service_healthy
-      kafka2:
-        condition: service_healthy
-      kafka3:
-        condition: service_healthy
-
 volumes:
-  kafka1-data:
-  kafka2-data:
-  kafka3-data:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  sink-data:
+  prometheus-data:
+  grafana-data:
